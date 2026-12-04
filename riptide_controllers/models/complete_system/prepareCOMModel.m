@@ -2,7 +2,7 @@ function [M, MA, DQ, DL, B, mass, buoyancy, com, cob, I, flipCost, ...
           xCOM, refCOM] = prepareCOMModel(quadratic_damping, ...
           linear_damping_matrix, added_mass_matrix, wrench_mat, m, bouy, ...
           center_of_mass, center_of_buoyancy, inertia_matrix, flip_cost, ...
-          base_link, xBase, refBase)
+          base_link, xBase, refBase, PH)
 
 % Build the COM-based Fossen model and convert its base_link boundary signals.
 %
@@ -57,9 +57,9 @@ xCOM = baseLinkToCOM(xBase, offset);
 
 %% Reference trajectory
 
-% Ensure reference is a 10-by-13 matrix.
+% Ensure reference is a PH-by-13 matrix.
 
-reference = reshape(refBase, 10, 13);
+reference = reshape(refBase, PH, 13);
 
 
 % The reference quaternion may be zero until the first command arrives.
@@ -81,7 +81,7 @@ end
 
 %% Convert reference trajectory to COM
 
-for i = 1:10
+for i = 1:PH
 
     reference(i,:) = baseLinkToCOM(reference(i,:), offset);
 
@@ -92,7 +92,7 @@ end
 
 % Use measured attitude as fallback.
 
-for i = 1:10
+for i = 1:PH
 
     q = reference(i, 4:7).';
 
@@ -116,7 +116,7 @@ end
 % q and -q describe the same physical orientation.
 % Align each reference quaternion with the measured attitude.
 
-for i = 1:10
+for i = 1:PH
 
     q = reference(i, 4:7).';
 
