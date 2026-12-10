@@ -60,7 +60,7 @@
       # thrust it needs (inverse Fossen dynamics) as feedforward.
       profile: true
       linear_speed: 0.6        # m/s; 0.7 needs ~82 N for surge drag alone, over the 73 N hardware budget
-      linear_accel: 0.1        # m/s^2; was 0.5 (above ~0.7 the vehicle lags the profile). 2026-10-24: at 0.5 a
+      linear_accel: 0.3        # m/s^2; was 0.5 (above ~0.7 the vehicle lags the profile). 2026-10-24: at 0.5 a
                                # 3 cm step took +-23 N bursts on the V thrusters and pitched Talos ~8 deg
       linear_jerk: 0.3         # m/s^3; was 2.0. accel ramps over accel/jerk = 0.4 s
       # Straight up/down limits; linear_* above are then horizontal and a
