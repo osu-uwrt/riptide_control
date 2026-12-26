@@ -13,6 +13,9 @@
       gyro_gain: 1.0                  # fraction of each gyro innovation applied
       fog_gain: 1.0
       dvl_gain: 0.7
+      dvl_max_innovation: 0.15        # m/s; a DVL sample this far from the estimate is skipped (0: off). Table-edge
+                                      # spikes reach 0.2-0.8 m/s with every beam valid (2026-11-23 pool test)
+      dvl_max_rejections: 2           # consecutive skips before a sample is taken anyway (a real speed change)
       dvl_latency: 0.0                # s; extra age of DVL stamps. 0: nortek_dvl stamps at the measurement (arrival + dt2)
       tilt_time_constant: 1.0         # s; IMU gravity reference for roll/pitch
       depth_time_constant: 0.3        # s
@@ -56,9 +59,10 @@
       # rather than chased directly. The MPC tracks its pose, velocity, and the
       # thrust it needs (inverse Fossen dynamics) as feedforward.
       profile: true
-      linear_speed: 0.7        # m/s; the sim model tops out near 0.9 m/s (drag vs 28 N thrusters)
-      linear_accel: 0.5        # m/s^2; above ~0.7 the vehicle starts lagging the profile
-      linear_jerk: 2.0         # m/s^3; accel ramps over accel/jerk = 0.25 s
+      linear_speed: 0.6        # m/s; 0.7 needs ~82 N for surge drag alone, over the 73 N hardware budget
+      linear_accel: 0.3        # m/s^2; was 0.5 (above ~0.7 the vehicle lags the profile). 2026-10-24: at 0.5 a
+                               # 3 cm step took +-23 N bursts on the V thrusters and pitched Talos ~8 deg
+      linear_jerk: 0.3         # m/s^3; was 2.0. accel ramps over accel/jerk = 0.4 s
       # Straight up/down limits; linear_* above are then horizontal and a
       # diagonal move gets the ellipse between. -1: same as horizontal.
       # e.g. 0.3 / 0.3 / 2.0 to slow climbs and dives (the sim lags on climbs).
@@ -66,8 +70,8 @@
       linear_accel_vertical: 0.2   # m/s^2
       linear_jerk_vertical: -1.0    # m/s^3
       angular_speed: 1.0       # rad/s
-      angular_accel: 1.2       # rad/s^2
-      angular_jerk: 6.0        # rad/s^3; 0.2 s ramp
+      angular_accel: 0.8       # rad/s^2
+      angular_jerk: 3.0        # rad/s^3; 0.2 s ramp
       max_reference_lag: 1.0   # m; re-seed the profile at the vehicle if it falls this far behind
       max_reference_lag_angle: 0.8  # rad
       # Reference governor: when the vehicle lags the profile (thrust saturation,
@@ -87,6 +91,10 @@
                                 #    odometry position, a few mm from the reference), not by a line
       heading_blend: 0.3        # m of path; changes in the turn rate are spread over this so the
                                 #    angular acceleration limit holds at any speed (0: off)
+      follow_frames: true       # points given in a TF frame that moves (mapping's object frames, not the
+                                #    robot's own) carry the path with them while it runs; headings stay as planned
+      frame_speed: 0.2          # m/s; how fast the path may be carried when its frames move or jump
+      frame_accel: 0.3          # m/s^2
       success_trust: 0.8        # result once trust (below) reaches this on the last waypoint
       progress_timeout: 10.0    # s without 5 cm of progress -> PROGRESS_FAIL
     trust:

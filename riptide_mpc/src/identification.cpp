@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <iomanip>
 #include <limits>
 #include <map>
 #include <numeric>
@@ -178,6 +179,7 @@ MatrixXd nullSpacePatterns(const MatrixXd &T) {
 std::vector<Step> buildSequence(const SequenceSettings &s, const Vector3d &start, double yaw,
                                 const MotionLimits &base, int thrusters, const MatrixXd &null_space) {
     std::vector<Step> steps;
+    Step::Block block = Step::Block::Statics;
     const Quaterniond heading(Eigen::AngleAxisd(yaw, Vector3d::UnitZ()));
     auto hold = [&](const Vector3d &p, const Quaterniond &q, const std::string &label, bool record) {
         Step st;
@@ -190,6 +192,7 @@ std::vector<Step> buildSequence(const SequenceSettings &s, const Vector3d &start
         st.segment.kind = Segment::Kind::Hold;
         st.segment.label = label;
         st.timeout = s.settle_timeout;
+        st.block = block;
         steps.push_back(st);
     };
     auto run = [&](int axis, double speed, int direction, const Vector3d &p, const Quaterniond &q, double span,
@@ -217,6 +220,7 @@ std::vector<Step> buildSequence(const SequenceSettings &s, const Vector3d &start
         st.segment.direction = direction;
         st.segment.label = label;
         st.timeout = span / speed + s.run_timeout_margin;
+        st.block = block;
         steps.push_back(st);
     };
 
@@ -246,10 +250,12 @@ std::vector<Step> buildSequence(const SequenceSettings &s, const Vector3d &start
         st.segment.label = label;
         st.timeout = s.settle_timeout;
         st.thrusters = thrusters;
+        st.block = block;
         steps.push_back(st);
         return steps.back();
     };
     if (s.thruster_ramps && thrusters > 0) {
+        block = Step::Block::ThrusterRamps;
         hold(start, heading, "start thruster ramps", false);
         for (int i = 0; i < thrusters; ++i) {
             Step &st = ident(Step::Kind::Ramp, Segment::Kind::Ramp, heading, "ramp thruster " + std::to_string(i),
@@ -258,7 +264,8 @@ std::vector<Step> buildSequence(const SequenceSettings &s, const Vector3d &start
             st.segment.amplitude = s.ramp_force;
         }
     }
-    if (s.null_space && thrusters > 0 && null_space.rows() == thrusters)
+    if (s.null_space && thrusters > 0 && null_space.rows() == thrusters) {
+        block = Step::Block::NullSpace;
         for (int j = 0; j < null_space.cols(); ++j)
             for (double sign : {1., -1.}) {
                 Step &st = ident(Step::Kind::NullSpace, Segment::Kind::NullSpace, heading,
@@ -268,18 +275,21 @@ std::vector<Step> buildSequence(const SequenceSettings &s, const Vector3d &start
                 st.bias = sign * s.null_amplitude * null_space.col(j);
                 st.pre_secs = s.null_settle;
             }
+    }
     const struct {
         bool enabled;
         int axis;
         Vector3d offset;
         const std::vector<double> *speeds;
         const char *name;
-    } linear[] = {{s.surge, 0, heading * Vector3d(s.lane_length, 0, 0), &s.linear_speeds, "surge"},
-                  {s.sway, 1, heading * Vector3d(0, s.lane_length, 0), &s.linear_speeds, "sway"},
-                  {s.heave, 2, Vector3d(0, 0, -s.heave_span), &s.heave_speeds, "heave"}};
+        Step::Block block;
+    } linear[] = {{s.surge, 0, heading * Vector3d(s.lane_length, 0, 0), &s.linear_speeds, "surge", Step::Block::Surge},
+                  {s.sway, 1, heading * Vector3d(0, s.lane_length, 0), &s.linear_speeds, "sway", Step::Block::Sway},
+                  {s.heave, 2, Vector3d(0, 0, -s.heave_span), &s.heave_speeds, "heave", Step::Block::Heave}};
     for (const auto &l : linear) {
         if (!l.enabled)
             continue;
+        block = l.block;
         hold(start, heading, std::string("start ") + l.name, false);
         // Heave runs go down first: +z is up, so "direction" is the sign of the body z velocity.
         const int out_sign = l.axis == 2 ? -1 : 1;
@@ -290,6 +300,7 @@ std::vector<Step> buildSequence(const SequenceSettings &s, const Vector3d &start
             }
     }
     if (s.yaw) {
+        block = Step::Block::Yaw;
         const Quaterniond a(Eigen::AngleAxisd(yaw - s.yaw_span / 2, Vector3d::UnitZ()));
         const Quaterniond b(Eigen::AngleAxisd(yaw + s.yaw_span / 2, Vector3d::UnitZ()));
         hold(start, a, "start yaw", false);
@@ -300,6 +311,7 @@ std::vector<Step> buildSequence(const SequenceSettings &s, const Vector3d &start
             }
     }
     if (s.releases && thrusters > 0) {
+        block = Step::Block::Releases;
         struct Attitude {
             const char *label;
             Vector3d axis;
@@ -328,6 +340,7 @@ std::vector<Step> buildSequence(const SequenceSettings &s, const Vector3d &start
             steps.back().guarded = false; // it starts from the free-float attitude
         }
     }
+    block = Step::Block::Finish;
     hold(start, heading, "finish", false);
     return steps;
 }
@@ -439,7 +452,8 @@ void fitReleases(const YAML::Node &prior, const YAML::Node &vehicle, double mass
                  const std::vector<Sample> &samples, const std::vector<Segment> &segments, Result &result);
 
 void fitHydrodynamics(const YAML::Node &prior, double mass, const std::vector<Sample> &samples,
-                      const std::vector<Segment> &segments, Result &result, const YAML::Node &vehicle) {
+                      const std::vector<Segment> &segments, Result &result, const YAML::Node &vehicle,
+                      const FitOptions &options) {
     const double weight = mass * kGravity;
     const double rho = prior["water_density"].as<double>();
 
@@ -628,8 +642,13 @@ void fitHydrodynamics(const YAML::Node &prior, double mass, const std::vector<Sa
         const double d1 = a.drag_ok ? a.d1 : getEntry(prior["linear_damping6x6"], d, d);
         const double d2 = a.drag_ok ? a.d2 : prior["quadratic_damping"][d].as<double>();
 
-        // inertia: integral(excess - drag) dt = M dv over accel and decel windows
-        std::vector<double> dvs, js;
+        // inertia: integral(excess - drag) dt = M dv over accel and decel windows. Each window keeps its
+        // segment's samples so the fit can be repeated with the thrust delayed (the lag check).
+        struct Window {
+            std::vector<const Sample *> ss;
+            std::size_t i, j;
+        };
+        std::vector<Window> wins;
         for (const Segment *seg : list) {
             const auto ss = segmentSamples(samples, seg->id);
             std::vector<double> s(ss.size());
@@ -638,15 +657,7 @@ void fitHydrodynamics(const YAML::Node &prior, double mass, const std::vector<Sa
                 smax = std::max(smax, s[k] = seg->direction * along(*ss[k], axis));
             if (smax < 0.02 || ss.size() < 4)
                 continue;
-            auto window = [&](std::size_t i, std::size_t j) {
-                double y = 0;
-                for (std::size_t k = i + 1; k <= j; ++k) {
-                    const double v = 0.5 * (along(*ss[k - 1], axis) + along(*ss[k], axis));
-                    y += excess(*ss[k]) * ss[k]->dt - (d1 * v + d2 * std::abs(v) * v) * ss[k]->dt;
-                }
-                dvs.push_back(along(*ss[j], axis) - along(*ss[i], axis));
-                js.push_back(y);
-            };
+            auto window = [&](std::size_t i, std::size_t j) { wins.push_back({ss, i, j}); };
             std::size_t i0 = 0;
             while (i0 < s.size() && s[i0] < 0.05 * smax)
                 ++i0;
@@ -664,30 +675,79 @@ void fitHydrodynamics(const YAML::Node &prior, double mass, const std::vector<Sa
             if (j1 < s.size() && j1 > j0 && j0 > i1)
                 window(j0, j1);
         }
-        a.windows = static_cast<int>(dvs.size());
-        const double rigid = rigidInertia(prior, d, mass);
-        if (a.windows >= 2) {
+        // M dv = J over the windows (least squares through the origin), with the thrust taken `lag` s earlier:
+        // J = thrust impulse over (t_i - lag, t_j - lag] minus the drag over (t_i, t_j].
+        auto inertiaFit = [&](double lag, double &m_total, double &r2) {
+            std::vector<double> dvs, js;
+            for (const Window &w : wins) {
+                // cumulative excess impulse at each sample time; flat outside the segment (holding before it)
+                std::vector<double> ts(w.ss.size()), cs(w.ss.size(), 0.);
+                for (std::size_t k = 0; k < w.ss.size(); ++k) {
+                    ts[k] = w.ss[k]->t;
+                    if (k > 0)
+                        cs[k] = cs[k - 1] + excess(*w.ss[k]) * w.ss[k]->dt;
+                }
+                auto cumulative = [&](double t) {
+                    if (t <= ts.front())
+                        return cs.front();
+                    if (t >= ts.back())
+                        return cs.back();
+                    const std::size_t k = std::upper_bound(ts.begin(), ts.end(), t) - ts.begin();
+                    const double f = (t - ts[k - 1]) / (ts[k] - ts[k - 1]);
+                    return cs[k - 1] + f * (cs[k] - cs[k - 1]);
+                };
+                double y = cumulative(ts[w.j] - lag) - cumulative(ts[w.i] - lag);
+                for (std::size_t k = w.i + 1; k <= w.j; ++k) {
+                    const double v = 0.5 * (along(*w.ss[k - 1], axis) + along(*w.ss[k], axis));
+                    y -= (d1 * v + d2 * std::abs(v) * v) * w.ss[k]->dt;
+                }
+                dvs.push_back(along(*w.ss[w.j], axis) - along(*w.ss[w.i], axis));
+                js.push_back(y);
+            }
             double num = 0, den = 0;
             for (std::size_t k = 0; k < dvs.size(); ++k)
                 num += js[k] * dvs[k], den += dvs[k] * dvs[k];
-            a.mass_total = num / den;
-            a.added_mass = a.mass_total - rigid;
+            m_total = num / den;
             const double mean = std::accumulate(js.begin(), js.end(), 0.) / js.size();
             double res = 0, tot = 0;
             for (std::size_t k = 0; k < dvs.size(); ++k) {
-                res += std::pow(js[k] - a.mass_total * dvs[k], 2);
+                res += std::pow(js[k] - m_total * dvs[k], 2);
                 tot += std::pow(js[k] - mean, 2);
             }
-            a.mass_r2 = tot > 0 ? 1 - res / tot : 0;
-            // Over 3x rigid is rejected: Talos fits 3-4x on surge/sway, but a model with those
-            // values flew much worse (2026-10-03), so they are likely sensing/actuation lag
-            // folded into the inertia rather than mass.
+            r2 = tot > 0 ? 1 - res / tot : 0;
+        };
+        a.windows = static_cast<int>(wins.size());
+        const double rigid = rigidInertia(prior, d, mass);
+        if (a.windows >= 2) {
+            inertiaFit(0., a.mass_total, a.mass_r2);
+            a.added_mass = a.mass_total - rigid;
+            a.lag_checked = true;
+            a.lag_mass_total = a.mass_total, a.lag_r2 = a.mass_r2;
+            for (double lag = options.lag_step; lag <= options.lag_search + 1e-9; lag += options.lag_step) {
+                double m, r2;
+                inertiaFit(lag, m, r2);
+                if (std::isfinite(m) && r2 > a.lag_r2)
+                    a.best_lag = lag, a.lag_mass_total = m, a.lag_r2 = r2;
+            }
+            // Talos's surge fits came out at 3-4x rigid, and a model with that flew worse on 2026-10-03 (with the
+            // rpm_offset 140 ESC bug). The lag check tells real mass from thrust or sensing lag folded into it.
+            const double ratio = options.max_added_mass_ratio[d];
             const bool fit_ok = std::isfinite(a.mass_total) && a.mass_r2 >= 0.8;
-            const bool range_ok = a.added_mass > -0.25 * rigid && a.added_mass < 3 * rigid;
-            a.mass_ok = fit_ok && range_ok;
-            if (!a.mass_ok)
-                a.note += std::string(a.note.empty() ? "" : "; ") +
-                          (fit_ok ? "added mass rejected (outside -0.25..3x rigid)" : "added mass rejected (R2 < 0.8)");
+            const bool range_ok = a.added_mass > -0.25 * rigid && a.added_mass < ratio * rigid;
+            const bool lag_ok = a.best_lag <= options.max_inertia_lag + 1e-9;
+            a.mass_ok = fit_ok && range_ok && lag_ok;
+            if (!a.mass_ok) {
+                char why[160];
+                if (!fit_ok)
+                    std::snprintf(why, sizeof why, "added mass rejected (R2 < 0.8)");
+                else if (!range_ok)
+                    std::snprintf(why, sizeof why, "added mass rejected (outside -0.25..%gx rigid)", ratio);
+                else
+                    std::snprintf(why, sizeof why,
+                                  "added mass rejected (lag: %.2f s more thrust delay fits better, inertia %.1f)",
+                                  a.best_lag, a.lag_mass_total);
+                a.note += std::string(a.note.empty() ? "" : "; ") + why;
+            }
             a.added_mass = std::max(0., a.added_mass);
         } else {
             a.note += std::string(a.note.empty() ? "" : "; ") + "added mass: no complete accel/decel windows";
@@ -703,8 +763,9 @@ void fitHydrodynamics(const YAML::Node &prior, double mass, const std::vector<Sa
 // Output error over the releases: each release is simulated with the full model from the moment it starts,
 // driven by its recorded (decaying) thrust, and fitted (Levenberg-Marquardt) to the measured velocity, rates
 // and tilt. A free-floating vehicle pitches toward its COB-over-COM attitude while it rises, so the axes
-// couple too much for a one-axis regression. Fitted: heave/roll/pitch added mass and linear damping, and the
-// horizontal COB offset as a nuisance (the free-float attitude pins it; reported, not written). The statics'
+// couple too much for a one-axis regression. Fitted: heave/roll/pitch added mass and linear damping, roll/pitch
+// quadratic damping, and the horizontal COB offset as a nuisance (the free-float attitude pins it; reported, not
+// written). The statics'
 // vertical COB and buoyancy stay the holds' - a release only sees ratios to them (damping/stiffness) - and a
 // parameter not determined to 10% of its scale goes back to the prior.
 void fitReleases(const YAML::Node &prior, const YAML::Node &vehicle, double mass, const StaticsFit &hold_model,
@@ -744,15 +805,17 @@ void fitReleases(const YAML::Node &prior, const YAML::Node &vehicle, double mass
     mean /= count;
     const Eigen::Array<double, 9, 1> scale = (sq / count - mean * mean).max(0.).sqrt().max(0.005);
 
-    // Parameters: 0,1 = cob x, y; then per axis 2 (heave), 3 (roll), 4 (pitch): added mass, linear damping.
-    const int params = 8;
+    // Parameters: 0,1 = cob x, y; then per axis 2 (heave), 3 (roll), 4 (pitch): added mass, linear damping;
+    // then 8, 9 = roll, pitch quadratic damping (without them the linear terms absorb the faster swings' drag).
+    const int linear_params = 8, params = 10;
     const auto axisOf = [](int j) { return 2 + (j - 2) / 2; };
     const auto isMass = [](int j) { return j >= 2 && j % 2 == 0; };
+    const auto quadAxis = [](int j) { return j - 5; };
     Eigen::VectorXd theta(params), ref(params);
     theta[0] = hold_model.cob.x();
     theta[1] = hold_model.cob.y();
     ref[0] = ref[1] = 0.02; // m: 10% of it = 2 mm
-    for (int j = 2; j < params; ++j) {
+    for (int j = 2; j < linear_params; ++j) {
         const int d = axisOf(j);
         theta[j] = getEntry(base[isMass(j) ? "added_mass6x6" : "linear_damping6x6"], d, d);
         ref[j] = isMass(j) ? rigidInertia(prior, d, mass) + theta[j] : std::max(theta[j], 1.);
@@ -760,7 +823,7 @@ void fitReleases(const YAML::Node &prior, const YAML::Node &vehicle, double mass
     // Damping scale (and start, where the prior has next to none): roll/pitch their critical damping
     // 2 sqrt(I K) with the righting stiffness K = B |cob| from the holds; an untuned prior (zero damping)
     // would otherwise demand a 0.1 standard error and start the fit from an undamped, ringing model.
-    for (int j = 3; j < params; j += 2) {
+    for (int j = 3; j < linear_params; j += 2) {
         const int d = axisOf(j);
         if (d < 3)
             continue;
@@ -770,11 +833,28 @@ void fitReleases(const YAML::Node &prior, const YAML::Node &vehicle, double mass
         if (theta[j] < 0.1 * critical)
             theta[j] = critical;
     }
+    // Quadratic damping scale: the drag equal to the linear scale at the axis' fast swings (95th percentile
+    // rate over the releases). An axis that barely swings gets a tight scale, so its quadratic term stays at
+    // the prior's instead of trading against the linear one.
+    for (int j = linear_params; j < params; ++j) {
+        const int d = quadAxis(j);
+        std::vector<double> rates;
+        for (const auto &shot : shots)
+            for (const Sample *x : shot)
+                rates.push_back(std::abs(x->w[d - 3]));
+        const auto fast = rates.begin() + static_cast<long>(0.95 * (rates.size() - 1));
+        std::nth_element(rates.begin(), fast, rates.end());
+        const double rate = std::max(*fast, 0.05);
+        theta[j] = base["quadratic_damping"][d].as<double>();
+        ref[j] = std::max(ref[2 * d - 1] / rate, theta[j]); // 2d - 1: the axis' linear damping
+    }
     const auto residual = [&](const Eigen::VectorXd &th) {
         YAML::Node h = YAML::Clone(base);
         h["cob_relative"] = std::vector<double>{th[0], th[1], hold_model.cob.z()};
-        for (int j = 2; j < params; ++j)
+        for (int j = 2; j < linear_params; ++j)
             setEntry(h[isMass(j) ? "added_mass6x6" : "linear_damping6x6"], axisOf(j), axisOf(j), std::max(0., th[j]));
+        for (int j = linear_params; j < params; ++j)
+            h["quadratic_damping"][quadAxis(j)] = std::max(0., th[j]);
         const FossenModel model = FossenModel::fromNodes(vehicle, h);
         const int n = model.thrusterCount();
         std::vector<double> r;
@@ -893,19 +973,25 @@ void fitReleases(const YAML::Node &prior, const YAML::Node &vehicle, double mass
         const double rigid = rigidInertia(prior, d, mass);
         a.added_mass = theta[jm];
         a.mass_total = rigid + theta[jm];
+        // Heave keeps its quadratic damping (the runs'); roll and pitch fit theirs here.
+        const int jq = d >= 3 ? d + 5 : -1;
         a.d1 = theta[jd];
-        a.d2 = base["quadratic_damping"][d].as<double>();
+        a.d2 = jq >= 0 ? theta[jq] : base["quadratic_damping"][d].as<double>();
         a.mass_r2 = a.drag_r2 = r2;
         // An implausible inertia from the same fit discredits that axis' damping too.
         const bool plausible = !free[jm] || (a.added_mass > -0.25 * rigid && a.added_mass < 4 * rigid);
         a.mass_ok = fit_ok && free[jm] && plausible;
-        a.drag_ok = fit_ok && free[jd] && plausible;
-        char m[220];
+        // Either damping term determined (the other stays at the prior's).
+        a.drag_ok = fit_ok && (free[jd] || (jq >= 0 && free[jq])) && plausible;
+        const auto status = [&](bool determined) {
+            return !determined ? "not determined (prior)" : plausible ? "fitted" : "rejected with it";
+        };
+        char m[300];
         std::snprintf(m, sizeof m,
-                      "release fit (relative to the hold statics), R2 %.2f: inertia %s, damping %s; free-float cob x %.4f, "
-                      "y %.4f%s",
-                      r2, !free[jm] ? "not determined (prior)" : plausible ? "fitted" : "implausible",
-                      !free[jd] ? "not determined (prior)" : plausible ? "fitted" : "rejected with it", theta[0], theta[1],
+                      "release fit (relative to the hold statics), R2 %.2f: inertia %s, damping %s%s%s; free-float cob "
+                      "x %.4f, y %.4f%s",
+                      r2, !free[jm] ? "not determined (prior)" : plausible ? "fitted" : "implausible", status(free[jd]),
+                      jq >= 0 ? ", quadratic damping " : "", jq >= 0 ? status(free[jq]) : "", theta[0], theta[1],
                       free[0] && free[1] ? "" : " (not determined)");
         a.note = fit_ok ? m : "release fit rejected (R2 < 0.8 or worse than the prior)";
         const auto runs_fit = std::find_if(result.axes.begin(), result.axes.end(),
@@ -1139,17 +1225,18 @@ std::vector<Sample> correctedSamples(const std::vector<Sample> &samples, const T
 } // namespace
 
 Result fit(const YAML::Node &prior, double mass, const std::vector<Sample> &samples,
-           const std::vector<Segment> &segments, const MatrixXd &thruster_matrix, const YAML::Node &vehicle) {
+           const std::vector<Segment> &segments, const MatrixXd &thruster_matrix, const YAML::Node &vehicle,
+           const FitOptions &options) {
     Result result;
     if (thruster_matrix.cols() > 0) {
         result.thrusters = fitThrusters(mass, stillChunks(samples, segments), thruster_matrix);
         if (result.thrusters.ok) {
             fitHydrodynamics(prior, mass, correctedSamples(samples, result.thrusters, thruster_matrix), segments,
-                             result, vehicle);
+                             result, vehicle, options);
             return result;
         }
     }
-    fitHydrodynamics(prior, mass, samples, segments, result, vehicle);
+    fitHydrodynamics(prior, mass, samples, segments, result, vehicle, options);
     return result;
 }
 
@@ -1259,6 +1346,11 @@ YAML::Node report(const YAML::Node &prior, const Result &r) {
         n["total_inertia"] = a.mass_total;
         n["inertia_r2"] = a.mass_r2;
         n["accel_windows"] = a.windows;
+        if (a.lag_checked) {
+            n["inertia_best_lag"] = a.best_lag;
+            n["inertia_at_best_lag"] = a.lag_mass_total;
+            n["inertia_r2_at_best_lag"] = a.lag_r2;
+        }
         if (!a.note.empty())
             n["note"] = a.note;
         out[names[d]] = n;
@@ -1314,7 +1406,8 @@ void writeRecording(const std::string &dir, const std::vector<Sample> &samples, 
             out << ',' << sign << i;
     out << '\n';
     for (const auto &s : samples) {
-        out << s.segment << ',' << s.t << ',' << s.dt;
+        // t is ROS time (~1.8e9 s): it needs all 17 digits, or it rounds to whole seconds.
+        out << s.segment << ',' << std::setprecision(17) << s.t << std::setprecision(10) << ',' << s.dt;
         for (const Vector3d *v : {&s.v, &s.w, &s.up})
             out << ',' << v->x() << ',' << v->y() << ',' << v->z();
         for (int i = 0; i < 6; ++i)
@@ -1386,6 +1479,10 @@ void readRecording(const std::string &dir, std::vector<Sample> &samples, std::ve
                 s.thrust_negative[i] = std::stod(c[18 + n + i]);
             }
         }
+        // Within a segment each sample's dt is the time since the previous one (Recorder::dvlVelocity), so t
+        // follows from the segment's first t. Recordings before 2026-10-11 wrote t rounded to whole seconds.
+        if (!samples.empty() && samples.back().segment == s.segment)
+            s.t = samples.back().t + s.dt;
         samples.push_back(s);
     }
 }

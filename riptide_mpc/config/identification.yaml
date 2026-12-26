@@ -12,7 +12,7 @@
     heave: true
     yaw: true
     lane_length: 3.0          # m of clear water ahead (+x) and to port (+y) of the start
-    heave_span: 2.0           # m below the start depth for the heave lanes and the releases (keep clear of the
+    heave_span: 2.5           # m below the start depth for the heave lanes and the releases (keep clear of the
                               # floor); 0.4 never reached cruise
     yaw_span: 3.14159         # rad, centred on the start heading
     linear_speeds: [0.2, 0.35, 0.5, 0.7]   # 0.65 saturated the 73 N limit; slow levels cruise longest in 1.5 m lanes
@@ -21,6 +21,10 @@
     linear_accel: 0.5
     angular_accel: 1.2
     tilt: 0.44                # rad (25 deg) roll/pitch holds for the vertical COB offset (more tilt, more torque)
+    max_added_mass_ratio: [5.0, 5.0, 5.0, 3.0, 3.0, 3.0]  # surge sway heave roll pitch yaw: added mass above this
+                              # many rigid inertias is rejected. Talos's surge/sway fits are 2.3-3.6x in every session
+    max_inertia_lag: 0.25     # s; the inertia fit is retried with the thrust delayed up to 0.6 s, and rejected when a
+                              # delay beyond this fits better (lag folded into the inertia, not mass)
     max_iterations: 1         # >1: fly, fit all data so far, load the fit into the MPC, fly again; stops early
                               # when two fits agree (convergence_tolerance 10%, cob_tolerance 2 mm)
     repeats: 1                # out-and-back pairs per speed: more data in a small pool
